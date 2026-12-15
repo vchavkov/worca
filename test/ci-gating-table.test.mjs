@@ -20,7 +20,7 @@ const GATING = {
 // The ticket rule: a required check that judges the PR description, not the code, so the trigger and
 // cancellation rules below (GATING only) do not apply to it. The no-issue label is its bypass.
 const TICKET = { 'pr-context.yml': 'Linked issue' };
-const UNGATED = ['docker-image.yml', 'docker-rebuild.yml', 'label-by-author.yml', 'quarantine.yml', 'refresh-test-timings.yml', 'release-npm-app.yml', 'worca-metrics-pr-events.yml'];
+const UNGATED = ['aks-image.yml', 'docker-image.yml', 'docker-rebuild.yml', 'label-by-author.yml', 'quarantine.yml', 'refresh-test-timings.yml', 'release-npm-app.yml', 'worca-metrics-pr-events.yml'];
 const PR_ONLY = "${{ github.event_name == 'pull_request' }}";
 
 const cells = (line) => line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());

@@ -1,0 +1,97 @@
+name: Publish WorCA ARM64 to ACR
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: worca-dev-publish
+  cancel-in-progress: false
+
+jobs:
+  package:
+    if: github.repository == 'vchavkov/worca' && github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - run: |
+          npm ci
+          mkdir -p docker/.pack
+          npm pack --silent --pack-destination docker/.pack
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: worca-package
+          path: docker/.pack/worca-app-*.tgz
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: package
+    environment: worca-dev-publish
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      REGISTRY: ${{ vars.ACR_LOGIN_SERVER }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: worca-package
+          path: docker/.pack
+      - id: meta
+        run: |
+          set -eu
+          test "$(uname -m)" = aarch64
+          set -- docker/.pack/worca-app-*.tgz
+          test "$#" = 1 && test -f "$1" || exit 1
+          echo "tarball=$1" >> "$GITHUB_OUTPUT"
+          echo "claude_code=$(cat docker/CLAUDE_CODE_VERSION)" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          allow-no-subscriptions: true
+      - name: Authenticate Docker with a short-lived Entra token
+        run: |
+          set -eo pipefail
+          [[ "$REGISTRY" =~ ^[a-z0-9]+\.azurecr\.io$ ]]
+          az acr login --name "${REGISTRY%%.*}" --expose-token --query accessToken -o tsv |
+            docker login "$REGISTRY" --username 00000000-0000-0000-0000-000000000000 --password-stdin
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: image
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/arm64
+          build-args: |
+            WORCA_TARBALL=${{ steps.meta.outputs.tarball }}
+            CLAUDE_CODE_VERSION=${{ steps.meta.outputs.claude_code }}
+            VARIANT=slim
+          push: true
+          tags: ${{ env.REGISTRY }}/worca/app:${{ github.sha }}
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/buildcache/worca:arm64
+          cache-to: type=registry,ref=${{ env.REGISTRY }}/buildcache/worca:arm64,mode=max
+          provenance: mode=max
+          sbom: true
+      - name: Report immutable image for GitOps review
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: echo "\`$REGISTRY/worca/app@$DIGEST\`" >> "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        run: docker logout "$REGISTRY"
