@@ -5,6 +5,7 @@
 // key anywhere else (guarantee K2). Pure.
 
 import { gheTenantOfUrl } from '../core/ghe-host.mjs';
+import { AZURE_OPENAI_SLOT, AZURE_OPENAI_AUTH, AZURE_RESPONSES_PATH } from './azure-openai.mjs';
 
 export const PROTOCOLS = Object.freeze(['anthropic', 'openai', 'github']);
 export const AUTH_STYLES = Object.freeze(['x-api-key', 'bearer', 'copilot', 'github-user', 'none']);
@@ -32,9 +33,10 @@ const OPENAI_PATHS = Object.freeze([
  * The built-in slots. `local` exists only when the operator names its upstream. `github`
  * ("push as me") exists in multi mode, and in single mode only with a GitHub App or OAuth
  * App: a pasted token needs no app, the "Sign in with GitHub" flow (and the renewal of an
- * expiring GitHub App user token) needs its client ID.
+ * expiring GitHub App user token) needs its client ID. `azure-openai` requires explicit
+ * single-mode operator configuration; it isn't a slots-file auth style.
  */
-export function builtinSlots({ localUrl = null, github = null, multi = false } = {}) {
+export function builtinSlots({ localUrl = null, github = null, multi = false, azureOpenAi = null } = {}) {
   const slots = [
     {
       // An API key (sk-ant-api…) or a Claude subscription token from `claude setup-token`
@@ -87,6 +89,13 @@ export function builtinSlots({ localUrl = null, github = null, multi = false } =
       paths: ANTHROPIC_PATHS, verify: null, keyHint: '',
     });
   }
+  if (azureOpenAi && !multi) {
+    slots.push({
+      id: AZURE_OPENAI_SLOT, label: 'Azure OpenAI workload identity', protocol: 'openai',
+      upstream: azureOpenAi.origin, auth: AZURE_OPENAI_AUTH, credential: 'operator',
+      paths: Object.freeze([Object.freeze(['POST', AZURE_RESPONSES_PATH])]),
+    });
+  }
   return slots;
 }
 
@@ -136,6 +145,7 @@ export function mergeSlots(builtins, extra) {
       if (!e || typeof e !== 'object') throw new Error(`${where} must be an object`);
       if (!SLOT_ID_RE.test(String(e.id || ''))) throw new Error(`${where}: id must match ${SLOT_ID_RE}`);
       if (e.id.startsWith(PLUGIN_SLOT_PREFIX)) throw new Error(`${where}: ids starting with "${PLUGIN_SLOT_PREFIX}" belong to plugin slots`);
+      if (e.id === AZURE_OPENAI_SLOT) throw new Error(`${where}: azure-openai is reserved for broker workload identity`);
       const base = byId.get(e.id) || {};
       const s = { ...base, ...e };
       if (!PROTOCOLS.includes(s.protocol)) throw new Error(`${where}: protocol must be one of ${PROTOCOLS.join(', ')}`);
@@ -170,7 +180,16 @@ export function mergeSlots(builtins, extra) {
       byId.set(s.id, s);
     }
   }
-  return [...byId.values()].map((s) => Object.freeze(s));
+  const slots = [...byId.values()];
+  requireExclusiveAzureOrigin(slots.filter((s) => s.id !== AZURE_OPENAI_SLOT), byId.get(AZURE_OPENAI_SLOT)?.upstream);
+  return slots.map((s) => Object.freeze(s));
+}
+
+/** A second slot must not shadow the restricted Azure slot in origin-based bridge routing. */
+export function requireExclusiveAzureOrigin(slots, origin) {
+  if (origin && slots.some((s) => URL.canParse(s.upstream) && new URL(s.upstream).origin === origin)) {
+    throw new Error('the configured Azure OpenAI origin belongs exclusively to the azure-openai slot');
+  }
 }
 
 /** Slot ids worca derives from enabled plugins' models start with this; nothing else may. */

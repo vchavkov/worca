@@ -4,7 +4,7 @@
 // worca server calls. Both HTTP listeners (main.mjs) hand requests here; the key
 // page (ui-server.mjs) uses the credential methods.
 import { seal, open, suffixOf, keyId } from './vault.mjs';
-import { isAllowedPath, pathIssue, validatePluginSlots, PLUGIN_SLOT_PREFIX } from './slots.mjs';
+import { isAllowedPath, validatePluginSlots, requireExclusiveAzureOrigin, PLUGIN_SLOT_PREFIX } from './slots.mjs';
 import { resolveToken, tokenFromHeaders, parseMintRequest, mintToken, safeEqual, normalizeBillTo } from './tokens.mjs';
 import { createUsageTap, priceUsage, listRatesFor, requestWithUsage, UNPRICED_RATES } from './usage.mjs';
 import { scrubText } from './scrub.mjs';
@@ -12,6 +12,10 @@ import { createLimits } from './limits.mjs';
 import { createCopilotExchange, copilotHostCheck, parseGithubSecret, refreshGithubToken } from './copilot.mjs';
 import { gheTenantOfUrl } from '../core/ghe-host.mjs';
 import { fetchUpstream } from './upstream-request.mjs';
+import {
+  AZURE_OPENAI_AUTH, AZURE_IDENTITY_REQUIRED, AZURE_RESPONSES_PATH,
+  azureResponsesBody, azureResponseScrubber, createAzureWorkloadCredential,
+} from './azure-openai.mjs';
 
 export const MAX_REQUEST_BYTES = 32 << 20;
 // Every request body is held in memory until its upstream call ends, so the bodies of all
@@ -150,8 +154,15 @@ export function createBrokerService({ config, slots: baseSlots, store, log = () 
     const r = config.unpricedRates || UNPRICED_RATES;
     log(`no list price for ${model ? `model ${model}` : 'a response that names no model'} on ${slotId}: booked at the fallback rate ($${r.input} in / $${r.output} out per million tokens; WORCA_BROKER_UNPRICED_USD_PER_MTOK)`);
   };
+  const azure = config.azureOpenAi;
+  const azureCredential = azure?.identity ? createAzureWorkloadCredential(azure.identity, { fetchImpl, now }) : null;
+  const validatedPlugins = (list) => {
+    const next = validatePluginSlots(list, baseSlots.map((s) => s.id));
+    requireExclusiveAzureOrigin(next, azure?.origin);
+    return next;
+  };
   let storedPluginSlots = [];
-  try { storedPluginSlots = validatePluginSlots(store.getPluginSlots ? store.getPluginSlots() : [], baseSlots.map((s) => s.id)); }
+  try { storedPluginSlots = validatedPlugins(store.getPluginSlots ? store.getPluginSlots() : []); }
   catch (err) { log(`stored plugin slots ignored: ${err.message}`); }
   useSlots(storedPluginSlots);
   const limits = createLimits({ store, config, now });
@@ -183,8 +194,12 @@ export function createBrokerService({ config, slots: baseSlots, store, log = () 
     return exchanges.get(slot.id);
   };
 
-  /** Where a request for `slot` goes and the credential headers it carries. May throw (Copilot exchange). */
+  /** Where a request for `slot` goes and the credential headers it carries. */
   async function upstreamAuth(slot, secret, { force = false, incoming = {} } = {}) {
+    if (slot.auth === AZURE_OPENAI_AUTH) {
+      const grant = await azureCredential.getToken();
+      return { origin: azure.origin, headers: { authorization: `Bearer ${grant.token}` }, grant };
+    }
     if (slot.auth === 'copilot') {
       const t = await copilotFor(slot).token(secret, { force });
       return { origin: t.host, headers: { authorization: `Bearer ${t.token}` }, secrets: [t.token] };
@@ -198,7 +213,7 @@ export function createBrokerService({ config, slots: baseSlots, store, log = () 
 
   /** Replace the plugin slots (validated, stored). Returns them; throws on a bad list. */
   function setPluginSlots(list) {
-    const next = validatePluginSlots(list, baseSlots.map((s) => s.id));
+    const next = validatedPlugins(list);
     store.replacePluginSlots(next, now());
     useSlots(next);
     credCache.clear();
@@ -228,8 +243,9 @@ export function createBrokerService({ config, slots: baseSlots, store, log = () 
     return `${approved ? `${v} is approved for ${hostOf(approved)}, and ${slotName(slot)} now points at ${hostOf(origin)}: ` : ''}set ${v}_ORIGIN=${origin} on the broker to send it there`;
   }
 
-  /** {secret} (null secret for a keyless slot), or {missing:true}, or {error}. */
+  /** {secret} (null for a keyless or workload-identity slot), or {missing:true}, or {error}. */
   function resolveCredential(billTo, slot) {
+    if (slot.auth === AZURE_OPENAI_AUTH) return azureCredential ? { secret: null, row: null } : { error: AZURE_IDENTITY_REQUIRED };
     if (slot.credential === 'none' || slot.auth === 'none') return { secret: null, row: null };
     const ck = `${billTo}|${slot.id}`;
     const hit = credCache.get(ck);
@@ -353,6 +369,9 @@ export function createBrokerService({ config, slots: baseSlots, store, log = () 
         ...(slot.signIn ? { signIn: slot.signIn } : {}),
         ...(slot.plugin ? { plugin: slot.plugin, host: hostOf(slot.upstream) } : {}),
       };
+      if (slot.auth === AZURE_OPENAI_AUTH) return azureCredential
+        ? { ...base, state: 'operator' }
+        : { ...base, state: 'invalid', verifyError: AZURE_IDENTITY_REQUIRED };
       if (slot.credential === 'none' || slot.auth === 'none') return { ...base, state: 'keyless' };
       if (config.mode === 'single') {
         const k = config.singleKeys[slot.id];
@@ -408,6 +427,7 @@ export function createBrokerService({ config, slots: baseSlots, store, log = () 
     const slot = m ? slotById.get(m[1]) : null;
     if (!slot) { const e = brokerError('anthropic', 404, 'not_found_error', 'unknown credential slot'); sendJson(res, e.status, e.body); return; }
     const rest = m[2] || '/';
+    const isAzure = slot.auth === AZURE_OPENAI_AUTH;
     const fail = (status, type, message, extra) => { const e = brokerError(slot.protocol, status, type, message); sendJson(res, e.status, e.body, extra); };
     // Every credential refusal is a 403, never a 401: the Claude Code CLI retries a 401 up
     // to ten times with growing backoff (minutes of a hung spawn for a key that isn't
@@ -416,8 +436,12 @@ export function createBrokerService({ config, slots: baseSlots, store, log = () 
     const refuseAuth = (message) => fail(403, 'authentication_error', message);
 
     // The CLI's connectivity probe: answered here, never forwarded, no token needed.
-    if (req.method === 'HEAD' && rest === '/api/hello') { res.writeHead(200, { 'content-length': '0' }); res.end(); return; }
-    if (pathIssue(rest) || !isAllowedPath(slot, req.method, rest)) {
+    if (!isAzure && req.method === 'HEAD' && rest === '/api/hello') { res.writeHead(200, { 'content-length': '0' }); res.end(); return; }
+    if (isAzure && (req.method !== 'POST' || rest !== AZURE_RESPONSES_PATH || query)) {
+      fail(403, 'permission_error', `the Azure OpenAI slot accepts only POST ${AZURE_RESPONSES_PATH} without a query`);
+      return;
+    }
+    if (!isAzure && !isAllowedPath(slot, req.method, rest)) {
       fail(403, 'permission_error', `${req.method} ${rest} is not allowed for slot ${slot.id}`);
       return;
     }
@@ -468,16 +492,25 @@ export function createBrokerService({ config, slots: baseSlots, store, log = () 
     if (sized && !hold.take(declared)) { admit.release(); refuseBody('E_BUSY'); return; }
     let body;
     try {
-      body = requestWithUsage(slot, rest, await readBody(req, MAX_REQUEST_BYTES, sized ? null : hold.take,
-        { idleMs: config.bodyIdleMs ?? BODY_IDLE_MS, totalMs: config.bodyTotalMs ?? BODY_TOTAL_MS }));
+      const received = await readBody(req, MAX_REQUEST_BYTES, sized ? null : hold.take,
+        { idleMs: config.bodyIdleMs ?? BODY_IDLE_MS, totalMs: config.bodyTotalMs ?? BODY_TOTAL_MS });
+      body = isAzure ? azureResponsesBody(received, azure.deployment) : requestWithUsage(slot, rest, received);
+      if (isAzure && body.length > MAX_REQUEST_BYTES) { admit.release(); hold.release(); refuseBody('E_TOO_LARGE'); return; }
+      if (isAzure && body.length > hold.held() && !hold.take(body.length - hold.held())) {
+        admit.release(); hold.release(); refuseBody('E_BUSY'); return;
+      }
     } catch (err) {
       admit.release(); hold.release();
-      if (['E_TOO_LARGE', 'E_BUSY', 'E_TIMEOUT', 'E_BACKGROUND'].includes(err.code)) refuseBody(err.code);
+      if (err.code === 'E_AZURE_REQUEST') fail(400, 'invalid_request_error', err.message);
+      else if (['E_TOO_LARGE', 'E_BUSY', 'E_TIMEOUT', 'E_BACKGROUND'].includes(err.code)) refuseBody(err.code);
       else res.destroy();
       return;
     }
 
-    const baseHeaders = { ...upstreamRequestHeaders(req.headers, slot.headers), 'content-length': String(body.length) };
+    const baseHeaders = isAzure
+      ? { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'accept-encoding': 'identity' }
+      : upstreamRequestHeaders(req.headers, slot.headers);
+    baseHeaders['content-length'] = String(body.length);
     // Copilot's gateway answers from a Chat Completions or a Messages endpoint on one slot.
     const tapProtocol = /\/v1\/messages$/.test(rest) ? 'anthropic' : slot.protocol;
 
@@ -491,6 +524,8 @@ export function createBrokerService({ config, slots: baseSlots, store, log = () 
     const finish = (status, usage) => {
       if (settled) return; settled = true;
       admit.release(); hold.release();
+      // Book Azure from the pinned deployment, not untrusted response model/cost strings.
+      if (usage && isAzure) usage = { ...usage, model: azure.deployment, reportedUsd: null };
       const usd = usage && priced ? priceUsage(usage, config.unpricedRates || UNPRICED_RATES) : 0;
       if (usd > 0 && !Number.isFinite(usage.reportedUsd) && !listRatesFor(usage.model)) noteUnpriced(usage.model, slot.id);
       try {
@@ -525,24 +560,31 @@ export function createBrokerService({ config, slots: baseSlots, store, log = () 
       try { auth = await upstreamAuth(slot, cred.secret, { force: attempt > 0, incoming: req.headers }); }
       catch (err) {
         finish(err.status || 502, null);
-        if (err.status === 401 || err.status === 403) {
+        if (isAzure) {
+          if (err.status === 403) refuseAuth(err.message); // fixed message from the credential module
+          else fail(502, 'api_error', 'Azure workload identity token service is unavailable');
+        } else if (err.status === 401 || err.status === 403) {
           if (cred.row) { store.setVerify(tok.bill_to, slot.id, { ok: false, error: err.message, now: now() }); credCache.delete(`${tok.bill_to}|${slot.id}`); }
           refuseAuth(`your ${slotName(slot)} no longer works (${err.message}). ${capital(whereToAdd(slot))}`);
         } else fail(502, 'api_error', `upstream unreachable: ${err.message}`);
         return;
       }
-      authSecrets = auth.secrets;
+      authSecrets = auth.secrets || [];
       const target = new URL(rest + query, auth.origin);
       if (target.origin !== auth.origin) { finish(403, null); fail(403, 'permission_error', 'destination refused'); return; }
-      try { up = doRequest(target, { method: req.method, headers: { ...baseHeaders, ...auth.headers }, timeout: UPSTREAM_IDLE_MS }); }
-      catch { finish(502, null); fail(502, 'api_error', 'upstream unreachable'); return; }
+      try {
+        up = doRequest(target, {
+          method: req.method, headers: { ...baseHeaders, ...auth.headers }, timeout: UPSTREAM_IDLE_MS,
+          ...(isAzure ? { fetchImpl } : {}),
+        });
+      } catch { finish(502, null); fail(502, 'api_error', 'upstream unreachable'); return; }
       up.on('timeout', () => up.destroy(new Error('upstream idle timeout')));
       up.on('error', () => {
         finish(tap ? tapStatus : 502, tap ? tap.end() : null);
         if (!res.headersSent) fail(502, 'api_error', 'upstream unreachable');
         else res.destroy();
       });
-      up.on('response', (ur) => onResponse(ur, attempt));
+      up.on('response', (ur) => onResponse(ur, attempt, auth.grant));
       up.end(body);
       // The body is forwarded: its bytes leave the shared budget now, not when a long stream ends (V13),
       // and the reference goes with them, so a long stream does not keep an uncounted Buffer alive.
@@ -550,7 +592,7 @@ export function createBrokerService({ config, slots: baseSlots, store, log = () 
       if (slot.auth !== 'copilot') { body = null; hold.release(); }
     };
 
-    const onResponse = (ur, attempt) => {
+    const onResponse = (ur, attempt, grant) => {
       const status = ur.statusCode || 502;
       if (status === 401 && slot.auth === 'copilot' && attempt === 0) {
         ur.resume();
@@ -560,9 +602,23 @@ export function createBrokerService({ config, slots: baseSlots, store, log = () 
       }
       body = null; hold.release();
       if (status >= 300 && status < 400) {
-        ur.resume();
+        if (isAzure) ur.destroy(); else ur.resume();
         finish(502, null);
         fail(502, 'api_error', 'upstream redirect refused');
+        return;
+      }
+      if (isAzure && status >= 400) {
+        // Never forward Azure diagnostics or challenge headers. No request is retried.
+        ur.destroy();
+        finish(status, null);
+        if (status === 401 || status === 403) {
+          if (status === 401) azureCredential.invalidate(grant);
+          refuseAuth('Azure OpenAI rejected the broker identity; check its inference role on the configured account');
+        } else {
+          const wait = ur.headers['retry-after'];
+          const extra = /^\d{1,5}$/.test(wait) ? { 'retry-after': wait } : undefined;
+          fail(status, status === 429 ? 'rate_limit_error' : 'api_error', `Azure OpenAI returned HTTP ${status}`, extra);
+        }
         return;
       }
       if (status >= 400) {
@@ -613,14 +669,20 @@ export function createBrokerService({ config, slots: baseSlots, store, log = () 
         ur.on('error', () => { if (!settled) { finish(status, null); res.destroy(); } });
         return;
       }
-      tap = createUsageTap(tapProtocol, ur.headers['content-type']); tapStatus = status;
-      res.writeHead(status, agentResponseHeaders(ur.headers));
+      const contentType = ur.headers['content-type'];
+      tap = createUsageTap(tapProtocol, contentType); tapStatus = status;
+      res.writeHead(status, isAzure
+        ? { 'content-type': /^text\/event-stream(?:\s*;|$)/i.test(contentType) ? 'text/event-stream' : 'application/json' }
+        : agentResponseHeaders(ur.headers));
       // A client that stops reading (never hangs up) would pause the upstream until its idle timeout, which
       // books nothing: after CLIENT_DRAIN_MS it counts as gone, and the rest is read and booked as for a hang-up.
       let drainTimer = null;
       const resume = () => { clearTimeout(drainTimer); ur.resume(); };
       res.on('close', resume);   // a pause waiting for 'drain' would never end once the client is gone
-      ur.on('data', (c) => {
+      const scrubber = isAzure ? azureResponseScrubber(grant.token) : null;
+      ur.on('data', (chunk) => {
+        const c = scrubber ? scrubber.write(chunk) : chunk;
+        if (!c.length) return;
         tap.write(c);
         if (clientGone) return;
         if (!res.write(c)) {
@@ -628,7 +690,12 @@ export function createBrokerService({ config, slots: baseSlots, store, log = () 
           drainTimer = setTimeout(() => { clientGone = true; res.destroy(); resume(); }, config.clientDrainMs ?? CLIENT_DRAIN_MS);
         }
       });
-      ur.on('end', () => { if (!clientGone) res.end(); finish(status, tap.end()); });
+      ur.on('end', () => {
+        const tail = scrubber?.end();
+        if (tail?.length) tap.write(tail);
+        if (!clientGone) res.end(tail);
+        finish(status, tap.end());
+      });
       ur.on('error', () => { finish(status, tap.end()); res.destroy(); });
     };
     await send(0);

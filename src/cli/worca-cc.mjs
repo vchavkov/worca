@@ -3924,7 +3924,7 @@ async function main() {
     if (sub === 'broker') {
       // Loaded lazily: the broker is its own process and needs none of the core graph.
       const { runBrokerCli } = await import('../broker/main.mjs');
-      return runBrokerCli(rest);
+      return runBrokerCli(rest, { proxyStatus: fetchProxy.status });
     }
   }
   // `worca --ui [...]` is the historical spelling of `worca ui start [...]`; hand the

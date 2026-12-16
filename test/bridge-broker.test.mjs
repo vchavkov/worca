@@ -2,8 +2,8 @@
 // Bridged models through the credential broker (plans/credential-broker-design.html §5.2,
 // §5.3): the CLI (a plain HTTP client here) presents its spawn token to worca's bridge,
 // the bridge translates and forwards to the model's broker slot, and the broker adds the
-// key — an OpenAI key, or a Copilot token it exchanges from the stored GitHub sign-in.
-// worca holds neither. Also: model→slot routing, discovery and imports through the
+// credential — an OpenAI key, a Copilot token exchanged from GitHub sign-in, or an
+// Azure access token from broker-only workload identity. worca holds none of those. Also: model→slot routing, discovery and imports through the
 // broker, and the Providers operations that move to the key page. Sandboxes HOME + WORCA_HOME.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -14,9 +14,7 @@ import { addGlobalModel } from '../src/core/settings.mjs';
 import { startBridge, stopBridge, bridgeBaseUrl } from '../src/core/bridge/server.mjs';
 import { endpointModelsForImport, copilotModelsForImport, testProviderConnection, patchProvider, beginCopilotLogin } from '../src/core/bridge/provider-ops.mjs';
 import { _resetForTests } from '../src/core/db.mjs';
-import { readBrokerConfig } from '../src/broker/config.mjs';
-import { builtinSlots, mergeSlots } from '../src/broker/slots.mjs';
-import { startBroker } from '../src/broker/main.mjs';
+import { loadBroker, startBroker } from '../src/broker/main.mjs';
 import { resetBrokerClient, brokerInfo, mintSpawnToken } from '../src/core/broker-client.mjs';
 import { modelSlot, routeUpstream, slotForBaseUrl } from '../src/core/broker-routing.mjs';
 import { withBillTo } from '../src/core/billing.mjs';
@@ -26,8 +24,34 @@ import { tmpDir } from './helpers/tmp.mjs';
 const OPENAI_KEY = 'sk-openai-real-key-0000000001';
 const GH_TOKEN = 'gho_realgithubsignin00000000000000000001';
 const SECRET = 'b'.repeat(48);
+const AZURE_ORIGIN = 'https://example-account.openai.azure.com';
+const DEPLOYMENT = 'gpt-5.4-mini';
+const AZURE_ACCESS = 'fixture.azure-broker-access-token.signature';
 let home, worcaHome, fake, fakeUrl, broker;
 const seen = [];
+const azureCalls = [];
+const sse = (type, fields) => `event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`;
+
+async function azureFetch(url, options) {
+  const target = new URL(url);
+  if (target.origin === 'https://login.microsoftonline.com') {
+    assert.equal(options.body.get('client_assertion'), 'fixture.projected-broker-assertion.signature');
+    return Response.json({ access_token: AZURE_ACCESS, token_type: 'Bearer', expires_in: 3600 });
+  }
+  assert.equal(target.href, `${AZURE_ORIGIN}/openai/v1/responses`);
+  const body = JSON.parse(options.body);
+  azureCalls.push({ body, headers: options.headers });
+  const toolResult = body.input.some((item) => item.type === 'function_call_output');
+  return new Response([
+    sse('response.created', { response: { status: 'in_progress' } }),
+    ...(toolResult
+      ? [sse('response.output_text.delta', { output_index: 0, delta: 'from Azure' })]
+      : [sse('response.output_item.added', { output_index: 0, item: { type: 'function_call', call_id: 'call_1', name: 'Look', arguments: '' } }),
+        sse('response.function_call_arguments.delta', { output_index: 0, delta: '{"name":"test"}' }),
+        sse('response.output_item.done', { output_index: 0, item: { type: 'function_call', call_id: 'call_1', name: 'Look', arguments: '{"name":"test"}' } })]),
+    sse('response.completed', { response: { status: 'completed', usage: { input_tokens: 8, output_tokens: 2 } } }),
+  ].join(''), { headers: { 'content-type': 'text/event-stream' } });
+}
 const prevEnv = {};
 for (const k of ['HOME', 'USERPROFILE', 'WORCA_HOME', 'WORCA_TEST_ALLOW_HOME_FALLBACK', 'WORCA_BROKER_URL', 'WORCA_BROKER_SECRET']) prevEnv[k] = process.env[k];
 const readBody = (req) => new Promise((r) => { let s = ''; req.on('data', (c) => { s += c; }); req.on('end', () => r(s)); });
@@ -75,13 +99,18 @@ before(async () => {
     { id: 'openai', upstream: fakeUrl },
     { id: 'copilot', upstream: fakeUrl, exchangeUrl: `${fakeUrl}/copilot_internal/v2/token` },
   ]));
-  const { config, errors } = readBrokerConfig({
+  const assertionFile = join(home, 'azure-assertion');
+  await writeFile(assertionFile, 'fixture.projected-broker-assertion.signature');
+  const { config, slots, errors } = loadBroker({
     WORCA_BROKER_MODE: 'single', WORCA_BROKER_SECRET: SECRET, WORCA_BROKER_HOST: '127.0.0.1', WORCA_BROKER_PORT: '0',
     WORCA_BROKER_KEY_OPENAI: OPENAI_KEY, WORCA_BROKER_KEY_COPILOT: GH_TOKEN, WORCA_BROKER_SLOTS_FILE: slotsFile,
+    WORCA_BROKER_AZURE_OPENAI_ORIGIN: AZURE_ORIGIN, WORCA_BROKER_AZURE_OPENAI_DEPLOYMENT: DEPLOYMENT,
+    AZURE_CLIENT_ID: '00000000-0000-0000-0000-000000000001', AZURE_TENANT_ID: '00000000-0000-0000-0000-000000000002',
+    AZURE_FEDERATED_TOKEN_FILE: assertionFile,
   });
   assert.deepEqual(errors, []);
-  const { readFileSync } = await import('node:fs');
-  broker = await startBroker({ config, slots: mergeSlots(builtinSlots(), JSON.parse(readFileSync(slotsFile, 'utf8'))), log: () => {} });
+  broker = await startBroker({ config, slots, log: () => {}, fetchImpl: (url, opts) =>
+    String(url).startsWith(`${fakeUrl}/`) ? fetch(url, opts) : azureFetch(url, opts) });
 
   process.env.WORCA_BROKER_URL = `http://127.0.0.1:${broker.ports.private}`;
   process.env.WORCA_BROKER_SECRET = SECRET;
@@ -91,6 +120,9 @@ before(async () => {
   await addGlobalModel({ id: 'oai-x', upstream: { provider: 'openai', api: 'openai-chat', model: 'gpt-x', baseUrl: `${fakeUrl}/v1` } });
   await addGlobalModel({ id: 'cp-x', upstream: { provider: 'copilot', api: 'openai-chat', model: 'gpt-4o' } });
   await addGlobalModel({ id: 'local-x', upstream: { provider: 'openai', api: 'openai-chat', model: 'qwen', baseUrl: 'http://127.0.0.1:1/v1' } });
+  await addGlobalModel({ id: 'azure-mini', upstream: {
+    provider: 'openai', api: 'openai-responses', model: DEPLOYMENT, baseUrl: `${AZURE_ORIGIN}/openai/v1`, capabilities: { reasoning: true },
+  } });
   await startBridge({ log: () => {} });
 });
 
@@ -117,6 +149,7 @@ const tokenFor = async (slot) => (await mintSpawnToken({ billTo: 'local', slots:
 test('routing: bridged models map to broker slots by provider and origin; local endpoints stay keyless', () => {
   assert.deepEqual(modelSlot('oai-x'), { slot: 'openai' });
   assert.deepEqual(modelSlot('cp-x'), { slot: 'copilot' });
+  assert.deepEqual(modelSlot('azure-mini'), { slot: 'azure-openai' });
   assert.deepEqual(modelSlot('local-x'), { keyless: true });
   assert.deepEqual(modelSlot('claude-sonnet-5'), { slot: 'anthropic' });
   const slots = [{ id: 'openrouter', upstream: 'https://openrouter.ai', auth: 'bearer' }, { id: 'gw', upstream: 'https://gw.acme.dev', auth: 'bearer' }];
@@ -152,6 +185,40 @@ test('a Copilot model: the broker exchanges the stored GitHub sign-in and pins t
   assert.equal(up.headers.authorization, 'Bearer cp-live-token-1');
   assert.equal(up.headers['copilot-integration-id'], 'vscode-chat', 'the editor headers pass the Copilot slot\'s allowlist');
   assert.ok(!seen.some((s) => /evil/.test(s.headers.host || '')), 'a non-Copilot host named by the exchange is ignored');
+});
+
+test('Azure Responses: the Claude bridge streams a tool call and its follow-up using only the spawn token', async () => {
+  const token = await tokenFor('azure-openai');
+  const call = async (messages) => {
+    const r = await fetch(`${bridgeBaseUrl('azure-mini')}/v1/messages`, {
+      method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'azure-mini', stream: true, max_tokens: 64, messages,
+        tools: [{ name: 'Look', input_schema: { type: 'object' } }] }),
+    });
+    const text = await r.text();
+    assert.equal(r.status, 200, text);
+    assert.match(r.headers.get('content-type'), /text\/event-stream/);
+    assert.doesNotMatch(text, /fixture\.|wbt_/);
+    return text;
+  };
+  const messages = [{ role: 'user', content: 'hello' }];
+  const tool = await call(messages);
+  assert.match(tool, /"type":"tool_use","id":"call_1","name":"Look"/);
+  const followup = await call([...messages,
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'call_1', name: 'Look', input: { name: 'test' } }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_1', content: 'looked' }] },
+  ]);
+  assert.match(followup, /from Azure/);
+  assert.equal(azureCalls.length, 2);
+  for (const { body, headers } of azureCalls) {
+    assert.equal(headers.authorization, `Bearer ${AZURE_ACCESS}`);
+    assert.equal(body.model, DEPLOYMENT);
+    assert.equal(body.store, false);
+    assert.equal(body.stream, true);
+    assert.deepEqual(body.include, ['reasoning.encrypted_content']);
+    assert.doesNotMatch(JSON.stringify({ body, headers }), /wbt_|projected-broker-assertion/);
+  }
+  assert.deepEqual(azureCalls[1].body.input.at(-1), { type: 'function_call_output', call_id: 'call_1', output: 'looked' });
 });
 
 test('a token for another slot is refused with the broker\'s 403, not re-wrapped as a 401', async () => {

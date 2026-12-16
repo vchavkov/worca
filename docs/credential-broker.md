@@ -121,7 +121,7 @@ Credentials cross exactly one boundary: from the broker to the provider.
 | K1 | No model credential exists anywhere an agent can reach. | Keys exist only in the broker. worca refuses to start in broker mode while it finds one in its environment, in a Claude Code sign-in (its own or an agent's HOME), in the model catalog or in provider settings. |
 | K2 | The broker alone decides where each credential goes. | Each slot has a fixed upstream origin in the broker's configuration, or registered by worca for an enabled plugin ([Plugin slots](#plugin-slots)). A request names a slot, never a host. A saved key is bound to the origin it was saved for: a slot that later points elsewhere never sends it there. |
 | K3 | What an agent holds is worthless outside the instance. | Per-spawn `wbt_` tokens work only on the broker's private port, expire, and are revoked when their process exits. |
-| K4 | The broker never sends a credential back. | Allowlisted headers each way, no redirects followed, and provider error messages, and every answer to a `GET` (model lists, OpenRouter's key info, which labels the key masked), scrubbed of the key and of known key shapes. Model output streams through unscrubbed: the model never sees the key. worca also removes `wbt_` tokens from everything agents print. |
+| K4 | The broker never sends a credential back. | Allowlisted headers each way, no redirects followed, and provider error messages, and every answer to a `GET` (model lists, OpenRouter's key info, which labels the key masked), scrubbed of the key and of known key shapes. Model output streams through without general key-shape scrubbing (the model never sees the key); the Azure slot also masks its exact bearer in streamed replies. worca also removes `wbt_` tokens from everything agents print. |
 
 ### One spawn
 
@@ -374,6 +374,54 @@ If you signed Claude Code in inside the container before, its stored login is in
 `claude-config` volume. worca refuses to start while it's there; remove it with
 `docker compose run --rm worca rm /home/worca/.claude/.credentials.json`.
 
+### Azure OpenAI via AKS Workload Identity
+
+On a hosted single-user instance, the private broker can serve one Foundry Azure
+OpenAI deployment without a model API key. It is off unless you set both variables
+on the **broker** (`WORCA_BROKER_MODE=single`):
+
+```bash
+WORCA_BROKER_AZURE_OPENAI_ORIGIN=https://example-account.openai.azure.com
+WORCA_BROKER_AZURE_OPENAI_DEPLOYMENT=gpt-5.4-mini
+```
+
+Use the account's HTTPS origin only (no port, path, query, or credentials) and the
+actual deployment name. The broker registers the `azure-openai` slot automatically.
+Do not add it to the slots file or set `WORCA_BROKER_KEY_AZURE_OPENAI` (including
+`_FILE` or `_ORIGIN`). Leave both Azure slot variables unset to disable it.
+
+- Give **only the broker pod** a dedicated AKS Workload Identity service account.
+  Federate that exact account with Entra, and grant the identity the required
+  inference data-plane role on the Foundry account (for OpenAI models, Cognitive
+  Services OpenAI User). The broker uses the injected `AZURE_CLIENT_ID`,
+  `AZURE_TENANT_ID`, and `AZURE_FEDERATED_TOKEN_FILE`. Never mount the assertion or
+  enable this identity in the WorCA, sign-in gateway, or agent pods. Browser sign-in
+  is separate from model identity.
+- The broker exchanges the projected assertion only at `login.microsoftonline.com`
+  for [the Foundry Responses scope](https://learn.microsoft.com/azure/foundry/foundry-models/how-to/configure-entra-id#use-microsoft-entra-id-in-your-code)
+  `https://ai.azure.com/.default`. It caches access tokens only in memory and rereads
+  the rotated projection when renewing. No CLI sign-in, client secret, managed
+  identity endpoint, or model key is used. Slot status shows whether identity is
+  configured, not whether Entra or Azure has accepted it.
+- Keep broker port 8080 private, with the normal WorCA-to-broker shared secret and
+  agent user isolation. The broker needs egress to the Entra token host and the one
+  configured Azure OpenAI host. Both requests honor the broker's `HTTPS_PROXY` and
+  `NO_PROXY`. Do not grant the WorCA or agent pods direct model or IMDS access.
+
+In **Models › Catalogue**, add a model manually using the **Claude Code** engine and
+**OpenAI Responses** as its connection API. For the example above, set its base URL
+to `https://example-account.openai.azure.com/openai/v1` and its upstream model to
+`gpt-5.4-mini`. Leave keys and auth headers empty. Test the entry, then select it for
+Chat, workflows and any auxiliary jobs that should use it; this does not change any
+model defaults. Discovery and Chat Completions are not served by this slot.
+
+Agents still present only a slot-scoped spawn token. The slot forwards only
+`POST /openai/v1/responses`, with no query, the configured model and `store: false`.
+Requests are stateless: inline input and client-side function tools are supported;
+stored response references, hosted tools and background jobs are not. Existing
+broker budgets and usage accounting apply. Booked dollars are an estimate based on
+the deployment name (or the configured fallback rate), not an Azure bill.
+
 ## Multi mode
 
 The broker runs as a second service next to worca, with its own volume for the encrypted key
@@ -425,7 +473,8 @@ Remove `CLAUDE_CODE_OAUTH_TOKEN` and `ANTHROPIC_API_KEY` from worca.
 With `WORCA_BROKER_URL` set, worca exits (code 78) with a list of what it found when any model
 credential is still within agents' reach:
 
-- a provider key in its environment, including `CODEX_API_KEY` and `CURSOR_API_KEY`;
+- a provider key in its environment, including `CODEX_API_KEY` and `CURSOR_API_KEY`,
+  or an `AZURE_FEDERATED_TOKEN_FILE` pointing to a workload identity assertion;
 - a stored Claude Code sign-in or an `apiKeyHelper` in its own or the agents' HOME;
 - a stored Codex sign-in (`~/.codex/auth.json`, or `$CODEX_HOME/auth.json`) in the same places;
 - a model in the catalog whose env holds a key or routes around the broker with

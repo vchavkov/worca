@@ -28,7 +28,9 @@ export function loadBroker(env = process.env) {
   let slots = [];
   try {
     const extra = config.slotsFile ? JSON.parse(readFileSync(config.slotsFile, 'utf8')) : undefined;
-    slots = mergeSlots(builtinSlots({ localUrl: config.localUrl, github: config.github, multi: config.mode === 'multi' }), extra);
+    slots = mergeSlots(builtinSlots({
+      localUrl: config.localUrl, github: config.github, multi: config.mode === 'multi', azureOpenAi: config.azureOpenAi,
+    }), extra);
   } catch (err) {
     errors.push(`slots: ${err.message}`);
   }
@@ -44,11 +46,11 @@ export function loadBroker(env = process.env) {
 
 /**
  * Start both listeners. Resolves with {close, ports} once listening.
- * @param {object} o {config, slots, store?, log?}
+ * @param {object} o {config, slots, store?, log?, now?, fetchImpl?}
  */
-export async function startBroker({ config, slots, store, log = (l) => process.stdout.write(`${l}\n`) }) {
+export async function startBroker({ config, slots, store, log = (l) => process.stdout.write(`${l}\n`), now, fetchImpl }) {
   const st = store || openStore(config.dataDir ? join(config.dataDir, 'broker.db') : ':memory:');
-  const service = createBrokerService({ config, slots, store: st, log });
+  const service = createBrokerService({ config, slots, store: st, log, now, fetchImpl });
   const rot = service.rotateVault();
   if (rot.rotated) log(`vault: re-encrypted ${rot.rotated} credential(s) with the new key`);
   if (rot.unreadable) log(`vault key changed: ${rot.unreadable} credential(s) can't be decrypted; people must enter them again (or set WORCA_BROKER_VAULT_KEY_OLD)`);
@@ -94,7 +96,7 @@ export function generateSecrets() {
 }
 
 /** `worca broker [serve]` entry. Returns an exit code, or never returns while serving. */
-export async function runBrokerCli(args = []) {
+export async function runBrokerCli(args = [], { proxyStatus } = {}) {
   const sub = args[0] || 'serve';
   if (sub === 'secrets') {
     const s = generateSecrets();
@@ -116,6 +118,9 @@ export async function runBrokerCli(args = []) {
   if (sub !== 'serve') { process.stderr.write('usage: worca broker [serve | secrets | revoke --person <email>]\n'); return 2; }
 
   const { config, slots, errors } = loadBroker();
+  if (config.azureOpenAi && ['invalid', 'unsupported'].includes(proxyStatus)) {
+    errors.push('the Azure OpenAI slot cannot start because the configured outbound proxy could not be applied');
+  }
   if (errors.length) {
     for (const e of errors) process.stderr.write(`worca broker: ${e}\n`);
     return EX_CONFIG;
