@@ -22,6 +22,17 @@ jobs:
         with:
           node-version-file: .nvmrc
           package-manager-cache: false
+      - name: Test Entra gateway
+        working-directory: deploy/entra-gateway
+        run: |
+          npm ci --ignore-scripts
+          npm test
+      - name: Verify the native ARM64 gateway image runs as nonroot
+        run: |
+          set -eu
+          docker build --platform linux/arm64 --tag worca-entra-gateway:verify deploy/entra-gateway
+          docker run --rm --platform linux/arm64 --network none --entrypoint node worca-entra-gateway:verify \
+            --input-type=module -e 'if (process.arch !== "arm64" || process.getuid() !== 1000) process.exit(1); await import("./auth.mjs"); await import("./gateway.mjs");'
       - run: |
           npm ci
           mkdir -p docker/.pack
@@ -93,5 +104,18 @@ jobs:
         env:
           DIGEST: ${{ steps.image.outputs.digest }}
         run: echo "\`$REGISTRY/worca/app@$DIGEST\`" >> "$GITHUB_STEP_SUMMARY"
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: gateway
+        with:
+          context: deploy/entra-gateway
+          platforms: linux/arm64
+          push: true
+          tags: ${{ env.REGISTRY }}/worca/entra-gateway:${{ github.sha }}
+          provenance: mode=max
+          sbom: true
+      - name: Report immutable gateway image for GitOps review
+        env:
+          DIGEST: ${{ steps.gateway.outputs.digest }}
+        run: echo "\`worca/entra-gateway@$DIGEST\`" >> "$GITHUB_STEP_SUMMARY"
       - if: always()
         run: docker logout "$REGISTRY"
