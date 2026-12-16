@@ -13,9 +13,9 @@ import { Readable } from 'node:stream';
 
 /**
  * @param {URL} url
- * @param {{method?:string, headers?:Record<string, string|string[]>, timeout?:number}} opts
+ * @param {{method?:string, headers?:Record<string, string|string[]>, timeout?:number, fetchImpl?:typeof fetch}} opts
  */
-export function fetchUpstream(url, { method = 'GET', headers = {}, timeout = 0 } = {}) {
+export function fetchUpstream(url, { method = 'GET', headers = {}, timeout = 0, fetchImpl = globalThis.fetch } = {}) {
   const req = new EventEmitter();
   const ac = new AbortController();
   let res = null;
@@ -49,13 +49,14 @@ export function fetchUpstream(url, { method = 'GET', headers = {}, timeout = 0 }
     for (const [k, v] of Object.entries(headers)) if (k.toLowerCase() !== 'content-length') h[k] = Array.isArray(v) ? v.join(', ') : v;
     const withBody = body && body.length && method !== 'GET' && method !== 'HEAD';
     idle();
-    fetch(url, { method, headers: h, body: withBody ? body : undefined, redirect: 'manual', signal: ac.signal }).then((r) => {
+    fetchImpl(url, { method, headers: h, body: withBody ? body : undefined, redirect: 'manual', signal: ac.signal }).then((r) => {
       if (destroyed) { r.body?.cancel().catch(() => {}); return; }
       res = r.body ? Readable.fromWeb(r.body) : Readable.from([]);
       res.statusCode = r.status;
       res.headers = Object.fromEntries(r.headers);
       res.on('data', idle);
       res.on('end', () => clearTimeout(timer));
+      res.on('close', () => clearTimeout(timer));
       res.on('error', () => clearTimeout(timer));
       idle();
       req.emit('response', res);

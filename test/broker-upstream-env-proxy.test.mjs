@@ -7,10 +7,13 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { once } from 'node:events';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { useEnvProxy } from '../src/core/env-proxy.mjs';
 import { readBrokerConfig } from '../src/broker/config.mjs';
 import { builtinSlots, mergeSlots } from '../src/broker/slots.mjs';
-import { startBroker } from '../src/broker/main.mjs';
+import { loadBroker, startBroker } from '../src/broker/main.mjs';
 import { fetchUpstream } from '../src/broker/upstream-request.mjs';
 import { startFakeUpstream, GOOD_KEY } from './helpers/fake-model-upstream.mjs';
 
@@ -67,6 +70,49 @@ test('an outside upstream goes through HTTPS_PROXY as a CONNECT', async () => {
   const r = await call('anthropic', '/v1/models');
   assert.equal(r.status, 502, r.text);   // the fake proxy refuses the tunnel
   assert.deepEqual(seen, ['CONNECT api.upstream.test:443']);
+});
+
+test('Azure Workload Identity and the Azure OpenAI model both go through HTTPS_PROXY', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'worca-azure-proxy-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, 'assertion');
+  await writeFile(file, 'fixture.projected-assertion.signature');
+  const { config, slots, errors } = loadBroker({
+    WORCA_BROKER_MODE: 'single', WORCA_BROKER_SECRET: SECRET, WORCA_BROKER_HOST: '127.0.0.1', WORCA_BROKER_PORT: '0',
+    WORCA_BROKER_AZURE_OPENAI_ORIGIN: 'https://example-account.openai.azure.com', WORCA_BROKER_AZURE_OPENAI_DEPLOYMENT: 'gpt-5.4-mini',
+    AZURE_CLIENT_ID: '00000000-0000-0000-0000-000000000001', AZURE_TENANT_ID: '00000000-0000-0000-0000-000000000002',
+    AZURE_FEDERATED_TOKEN_FILE: file,
+  });
+  assert.deepEqual(errors, []);
+  let fakeEntra = false;
+  const azure = await startBroker({ config, slots, log: () => {}, fetchImpl: (url, opts) => {
+    if (fakeEntra && new URL(url).hostname === 'login.microsoftonline.com') {
+      return Promise.resolve(Response.json({ access_token: 'fixture.access.signature', token_type: 'Bearer', expires_in: 3600 }));
+    }
+    return fetch(url, opts);
+  } });
+  t.after(() => azure.close());
+  const local = `http://127.0.0.1:${azure.ports.private}`;
+  const mint = await fetch(`${local}/internal/tokens`, {
+    method: 'POST', headers: { authorization: `Bearer ${SECRET}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ billTo: 'local', slots: ['azure-openai'], spawnId: 'sp-azure-proxy', kind: 'phase', issuer: 'srv-test' }),
+  });
+  assert.equal(mint.status, 200);
+  const { token } = await mint.json();
+  const send = () => fetch(`${local}/p/azure-openai/openai/v1/responses`, {
+    method: 'POST', headers: { authorization: `Bearer ${token}` }, body: JSON.stringify({ model: 'gpt-5.4-mini', input: 'hi' }),
+  });
+  seen.length = 0;
+  const entra = await send();
+  assert.equal(entra.status, 502);
+  assert.match(await entra.text(), /token service is unavailable/);
+  assert.deepEqual(seen, ['CONNECT login.microsoftonline.com:443']);
+
+  fakeEntra = true;
+  const model = await send();
+  assert.equal(model.status, 502);
+  assert.match(await model.text(), /upstream unreachable/);
+  assert.deepEqual(seen, ['CONNECT login.microsoftonline.com:443', 'CONNECT example-account.openai.azure.com:443']);
 });
 
 test('a NO_PROXY upstream goes direct', async () => {

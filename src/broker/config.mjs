@@ -9,6 +9,7 @@ import { normalizeTeamDomain } from '../core/cf-access.mjs';
 import { normalizeIssuer } from '../core/issuer-jwt.mjs';
 import { upstreamIssue } from './slots.mjs';
 import { unpricedRates } from './usage.mjs';
+import { AZURE_OPENAI_SLOT, azureOpenAiConfig } from './azure-openai.mjs';
 
 export const MODES = Object.freeze(['single', 'multi']);
 const HEADER_NAME_RE = /^[A-Za-z0-9-]{1,64}$/;
@@ -80,6 +81,10 @@ function singleKeys(env, readFile, errors) {
   for (const k of Object.keys(env)) {
     const m = /^WORCA_BROKER_KEY_([A-Z0-9_]+?)(_FILE|_ORIGIN)?$/.exec(k);
     if (!m) continue;
+    if (slotId(m[1]) === AZURE_OPENAI_SLOT) {
+      errors.push(`${k} is not supported: the azure-openai slot uses only broker workload identity`);
+      continue;
+    }
     if (m[2] !== '_ORIGIN') { names.add(m[1]); continue; }
     const v = String(env[k] || '').trim();
     if (!v) continue;
@@ -204,6 +209,7 @@ export function readBrokerConfig(env = process.env, { readFile = readFileSync } 
   if (ghSecret.value && !githubClientId) errors.push('WORCA_BROKER_GITHUB_CLIENT_SECRET needs WORCA_BROKER_GITHUB_CLIENT_ID');
   if (githubClientId && !/^[A-Za-z0-9._-]{8,64}$/.test(githubClientId)) errors.push('WORCA_BROKER_GITHUB_CLIENT_ID does not look like a GitHub client ID');
 
+  const azureOpenAi = azureOpenAiConfig(env, mode, errors);
   const { keys, origins: keyOrigins } = singleKeys(env, readFile, errors);
   const dataDir = String(env.WORCA_BROKER_DATA_DIR || '').trim() || null;
 
@@ -222,6 +228,7 @@ export function readBrokerConfig(env = process.env, { readFile = readFileSync } 
     identity,
     slotsFile: String(env.WORCA_BROKER_SLOTS_FILE || '').trim() || null,
     localUrl: String(env.WORCA_BROKER_LOCAL_URL || '').trim() || null,
+    azureOpenAi,
     github: githubClientId ? Object.freeze({
       clientId: githubClientId,
       clientSecret: ghSecret.value || null,
