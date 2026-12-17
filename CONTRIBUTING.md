@@ -203,7 +203,7 @@ Every other workflow is listed with the reason it does not gate.
 | `ci.yml` | yes | `CI gate` | The always-running gate job; every other `ci.yml` job reports through it. |
 | `parity-docker.yml` | yes | `parity (tree against the CI image)` | Its own check, on every PR into `dev`. |
 | `firefox-e2e.yml` | yes | `Firefox e2e (Playwright Firefox, branch and split tree)` | Its own check, on every PR into `dev`. |
-| `aks-image.yml` | no | — | Manual `workflow_dispatch` only from `dev` in `vchavkov/worca`: publishes the ARM64 app and gateway by default or the [pinned resolver](deploy/coredns/README.md) by explicit opt-in. |
+| `aks-image.yml` | no | — | Manual `workflow_dispatch` only from `dev` in `vchavkov/worca`: publishes the ARM64 app and gateway by default or the [pinned resolver](deploy/scripts/coredns/README.md) by explicit opt-in. |
 | `docker-image.yml` | no | — | Reusable `workflow_call`: builds images for release tags and the weekly rebuild, never runs on a PR. |
 | `docker-rebuild.yml` | no | — | Weekly schedule and manual runs only. |
 | `release-npm-app.yml` | no | — | Runs on `worca-app-v*` tags only, after merge. |

@@ -141,7 +141,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Reproduce and verify the pinned resolver
-        run: bash deploy/coredns/publish.sh prepare
+        run: bash deploy/scripts/coredns/publish.sh prepare
       - name: Install Skopeo from the runner's signed Ubuntu packages
         run: |
           sudo apt-get update
@@ -153,4 +153,4 @@ jobs:
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
           allow-no-subscriptions: true
       - name: Publish by digest and verify the registry read-back
-        run: bash deploy/coredns/publish.sh publish
+        run: bash deploy/scripts/coredns/publish.sh publish

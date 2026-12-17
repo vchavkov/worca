@@ -15,8 +15,8 @@ builder verifies the pinned SHA-256 of all three files and the extracted ELF;
 it never runs that ELF. Keep inputs and outputs out of Git.
 
 ```sh
-python3 -I deploy/coredns/build.py build "$UPSTREAM_DIR" "$SCRATCH/new-oci"
-python3 -I deploy/coredns/test_publish.py "$UPSTREAM_DIR"
+python3 -I deploy/scripts/coredns/build.py build "$UPSTREAM_DIR" "$SCRATCH/new-oci"
+python3 -I deploy/scripts/coredns/test_publish.py "$UPSTREAM_DIR"
 ```
 
 The tests require Skopeo and use local storage plus fixtures for downloads,
